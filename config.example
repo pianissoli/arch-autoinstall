@@ -1,0 +1,9 @@
+# arch-autoinstall configuration (KEY="value"; parsed, never sourced).
+DOTFILES_URL="https://github.com/pianissoli/.dotfiles.git"
+DOTFILES_REF="main"
+DOTFILES_PATH=".dotfiles"
+TIMEZONE="America/Sao_Paulo"
+LOCALES="en_US.UTF-8 pt_BR.UTF-8"
+KEYMAP="br-abnt2"
+DEFAULT_HOSTNAME="archie"
+DEFAULT_USER="pianissoli"

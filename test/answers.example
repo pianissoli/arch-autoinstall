@@ -1,0 +1,7 @@
+# Unattended answers for VM testing only (parsed, never sourced).
+HOSTNAME="archtest"
+USERNAME="tester"
+PASSWORD="test"
+DISK="/dev/vda"
+SERIAL_CONSOLE=1
+POWEROFF=1
