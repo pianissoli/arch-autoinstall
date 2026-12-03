@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Called from root's login shell. Starts the installer exactly once per boot,
+# on whichever console logs in first (or on the serial console when unattended
+# answers are supplied through QEMU fw_cfg). Never reboots on failure.
+LOCK=/run/arch-autoinstall.lock
+FW=/sys/firmware/qemu_fw_cfg/by_name/opt/arch-autoinstall/answers/raw
+ANSWERS=/run/arch-autoinstall.answers
+LOG=/var/log/arch-autoinstall.log
+TTY=$(tty 2>/dev/null || echo unknown)
+
+[ -e "$FW" ] || modprobe qemu_fw_cfg 2>/dev/null || true
+
+args=()
+if [ -r "$FW" ]; then
+    # Unattended (VM test): run only on the serial console so output is deterministic.
+    if [ "$TTY" != /dev/ttyS0 ]; then
+        echo "arch-autoinstall: unattended install runs on the serial console (ttyS0)."
+        exit 0
+    fi
+fi
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+    echo "arch-autoinstall: the installer is already running on $(cat "$LOCK/tty" 2>/dev/null || echo another console)."
+    echo "Log: $LOG    (run 'arch-autoinstall' manually to start it again)"
+    exit 0
+fi
+echo "$TTY" >"$LOCK/tty"
+
+if [ -r "$FW" ]; then
+    ( umask 077; cat "$FW" >"$ANSWERS" )
+    args=(--answers "$ANSWERS")
+fi
+
+echo "Starting arch-autoinstall (config: /etc/arch-autoinstall/config)..."
+/usr/local/bin/arch-autoinstall "${args[@]}"
+rc=$?
+rm -f "$ANSWERS"
+echo
+if [ "$rc" -eq 0 ]; then
+    echo "arch-autoinstall finished."
+else
+    echo "arch-autoinstall exited with status $rc."
+fi
+echo "Log: $LOG    Re-run with: arch-autoinstall"
+exit 0

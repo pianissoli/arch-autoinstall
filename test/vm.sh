@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Headless QEMU/KVM test harness for install.sh using the official Arch ISO.
-# Usage: test/vm.sh {fetch|minimal|full|verify}
+# Usage: test/vm.sh {fetch|minimal|full|verify|iso [ISO]}
 set -Eeuo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -141,7 +141,47 @@ verify_disk() {
     return "$rc"
 }
 
+# Boot the custom ISO (built by build.sh) through its own bootloader; the
+# installer autostarts and gets unattended answers via QEMU fw_cfg.
+run_iso() {
+    local iso=${1:-}
+    if [ -z "$iso" ]; then
+        iso=$(ls -t "$REPO"/out/*.iso 2>/dev/null | head -n1 || true)
+    fi
+    [ -f "$iso" ] || die "no custom ISO found (run: sudo ./build.sh); usage: $0 iso [ISO]"
+    [ -r "$OVMF_CODE" ] || die "OVMF not found (install edk2-ovmf)"
+    local t0=$SECONDS
+    mkdir -p "$RUN_DIR" "$VM_DIR" "$CACHE/logs"
+    rm -f "$DISK"
+    qemu-img create -q -f qcow2 "$DISK" 40G
+    cp "$OVMF_VARS_SRC" "$VARS"
+
+    local serve=$RUN_DIR/serve
+    rm -rf "$serve"; mkdir -p "$serve"
+    VM_PASSWORD="pw$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    export VM_PASSWORD
+    sed "s/^PASSWORD=.*/PASSWORD=\"$VM_PASSWORD\"/" "$REPO/test/answers.example" >"$serve/answers"
+    grep -q '^PASSWORD="pw' "$serve/answers" || die "failed to stage answers"
+    export VM_USER VM_HOST VM_FULL=1
+    VM_USER=$(sed -n 's/^USERNAME="\(.*\)"/\1/p' "$serve/answers")
+    VM_HOST=$(sed -n 's/^HOSTNAME="\(.*\)"/\1/p' "$serve/answers")
+
+    local logbase=$CACHE/logs/iso-$(date +%Y%m%d-%H%M%S)
+    qemu_common
+    log "Phase 1: booting $iso (autostart installer)"
+    start_qemu -cdrom "$iso" -fw_cfg "name=opt/arch-autoinstall/answers,file=$serve/answers"
+    python3 -I "$REPO/test/run-install.py" isoinstall "$SOCK" "$logbase-install.log"
+    wait "$QEMU_PID" 2>/dev/null || true
+    QEMU_PID=""
+    log "Install phase finished after $((SECONDS - t0))s"
+    local rc=0
+    verify_disk "$logbase-verify.log" || rc=$?
+    log "Total time for 'iso': $((SECONDS - t0))s (logs: $logbase-*.log)"
+    return "$rc"
+}
+
 case "${1:-}" in
+    iso)     run_iso "${2:-}" ;;
     fetch)   fetch_iso ;;
     minimal) cfg=$RUN_DIR/minimal.config
              mkdir -p "$RUN_DIR"
@@ -149,5 +189,5 @@ case "${1:-}" in
              run_case minimal "$cfg" ;;
     verify)  verify_disk "$CACHE/logs/verify-$(date +%Y%m%d-%H%M%S).log" ;;
     full)    run_case full "$REPO/config.example" ;;
-    *) echo "usage: $0 {fetch|minimal|full|verify}" >&2; exit 2 ;;
+    *) echo "usage: $0 {fetch|minimal|full|verify|iso [ISO]}" >&2; exit 2 ;;
 esac

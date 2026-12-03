@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive the QEMU serial console (unix socket) for arch-autoinstall tests.
 
-Usage: run-install.py install SOCK LOG BASE_URL | verify SOCK LOG
+Usage: run-install.py install SOCK LOG BASE_URL | isoinstall SOCK LOG | verify SOCK LOG
 Environment: VM_USER VM_HOST VM_PASSWORD VM_FULL
 """
 import os
@@ -156,6 +156,21 @@ def do_install(sock, logpath, base):
     print("Install finished in %ds" % (time.time() - t0), flush=True)
 
 
+def do_isoinstall(sock, logpath):
+    """Custom ISO: the installer autostarts on the autologin serial console."""
+    c = Console(sock, logpath, show=re.compile(r"==>|ERROR|WARNING|FAILED|Install complete|Starting arch-autoinstall|Not in official"))
+    print("Waiting for the autostarted installer on the serial console...", flush=True)
+    t0 = time.time()
+    m, _ = c.expect(rb"(INSTALL FAILED|Powering off\.)", 7200)
+    if m is None or m.group(1) == b"INSTALL FAILED":
+        raise SystemExit("INSTALL FAILED (see %s)" % logpath)
+    try:
+        c.expect(rb"@@NEVER@@", 120)
+    except TimeoutError:
+        raise SystemExit("VM did not power off")
+    print("Install finished in %ds" % (time.time() - t0), flush=True)
+
+
 CHECKS = [
     ("/boot mounted", "findmnt -n /boot", r"/boot\s+/dev/vda1\s+vfat"),
     ("swap active", "swapon --show=NAME,SIZE --noheadings", r"/dev/vda2"),
@@ -220,6 +235,8 @@ def main():
     mode, sock, logpath = sys.argv[1:4]
     if mode == "install":
         do_install(sock, logpath, sys.argv[4])
+    elif mode == "isoinstall":
+        do_isoinstall(sock, logpath)
     else:
         do_verify(sock, logpath)
 

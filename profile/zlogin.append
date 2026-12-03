@@ -1,0 +1,3 @@
+
+# arch-autoinstall: start the installer once per boot (see the script for details).
+/usr/local/bin/arch-autoinstall-autostart
