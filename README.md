@@ -263,3 +263,7 @@ Not yet tested:
 
 Roadmap: GitHub Actions builds and Releases are planned but not done; for now
 every build is local (`sudo ./build.sh`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
