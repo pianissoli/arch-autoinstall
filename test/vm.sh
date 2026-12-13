@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Headless QEMU/KVM test harness for install.sh using the official Arch ISO.
-# Usage: test/vm.sh {fetch|minimal|full|verify|iso [ISO]}
+# Usage: test/vm.sh {fetch|minimal|full|wifi|interactive|firstlogin|verify|iso [ISO]}
 set -Eeuo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -96,6 +96,7 @@ run_case() {
     export VM_PASSWORD
     sed "s/^PASSWORD=.*/PASSWORD=\"$VM_PASSWORD\"/" "$REPO/test/answers.example" >"$serve/answers"
     grep -q '^PASSWORD="pw' "$serve/answers" || die "failed to stage answers"
+    [ -z "${PRE_SERVE:-}" ] || "$PRE_SERVE" "$serve"
     ( cd "$serve" && exec python3 -I -m http.server "$HTTP_PORT" --bind 127.0.0.1 >"$CACHE/logs/http.log" 2>&1 ) &
     HTTP_PID=$!
 
@@ -105,11 +106,12 @@ run_case() {
     VM_HOST=$(sed -n 's/^HOSTNAME="\(.*\)"/\1/p' "$serve/answers")
     export VM_FULL=0
     [ "$name" = full ] && VM_FULL=1
+    export VM_EXTRA=${VM_EXTRA:-}
 
     qemu_common
     log "Phase 1: installing from the ISO ($name)"
     start_qemu -cdrom "$ISO" -kernel "$KERNEL" -initrd "$INITRD" -append "$APPEND"
-    python3 -I "$REPO/test/run-install.py" install "$SOCK" "$logbase-install.log" "http://10.0.2.2:$HTTP_PORT"
+    python3 -I "$REPO/test/run-install.py" "${SCENARIO:-install}" "$SOCK" "$logbase-install.log" "http://10.0.2.2:$HTTP_PORT"
     wait "$QEMU_PID" 2>/dev/null || true
     QEMU_PID=""
     log "Install phase finished after $((SECONDS - t0))s"
@@ -126,7 +128,8 @@ verify_disk() {
     mkdir -p "$RUN_DIR" "$CACHE/logs"
     local ans=$RUN_DIR/serve/answers
     [ -f "$ans" ] && [ -f "$DISK" ] || die "no installed VM disk / answers found; run minimal or full first"
-    export VM_PASSWORD VM_USER VM_HOST VM_FULL
+    export VM_PASSWORD VM_USER VM_HOST VM_FULL VM_EXTRA
+    VM_EXTRA=${VM_EXTRA:-}
     VM_PASSWORD=$(sed -n 's/^PASSWORD="\(.*\)"/\1/p' "$ans")
     VM_USER=$(sed -n 's/^USERNAME="\(.*\)"/\1/p' "$ans")
     VM_HOST=$(sed -n 's/^HOSTNAME="\(.*\)"/\1/p' "$ans")
@@ -180,6 +183,29 @@ run_iso() {
     return "$rc"
 }
 
+# Config shared by the extra scenarios: like `minimal`, plus the serial console
+# on the installed system (needed because these runs may not use --answers).
+scenario_config() { # scenario_config FILE [extra KEY="value" lines...]
+    local f=$1; shift
+    mkdir -p "$RUN_DIR"
+    printf 'TIMEZONE="America/Sao_Paulo"\nLOCALES="en_US.UTF-8 pt_BR.UTF-8"\nKEYMAP="br-abnt2"\nDEFAULT_HOSTNAME="archtest"\nDEFAULT_USER="tester"\nSERIAL_CONSOLE="1"\n' >"$f"
+    [ $# -eq 0 ] || printf '%s\n' "$@" >>"$f"
+}
+
+serve_wifi() { cp "$REPO/test/guest/wifi-setup.sh" "$1/wifi-setup.sh"; }
+
+# Serve the fixture dotfiles repo as a bare repo over dumb HTTP.
+serve_dotfiles() {
+    local serve=$1 w=$RUN_DIR/dotfiles-work
+    rm -rf "$w"; mkdir -p "$w"
+    cp -a "$REPO/test/fixtures/dotfiles-minimal/." "$w/"
+    git -C "$w" init -q -b main
+    git -C "$w" add -A
+    git -C "$w" -c user.name=test -c user.email=test@example.invalid commit -q -m fixture
+    git clone -q --bare "$w" "$serve/dotfiles.git"
+    git -C "$serve/dotfiles.git" update-server-info
+}
+
 case "${1:-}" in
     iso)     run_iso "${2:-}" ;;
     fetch)   fetch_iso ;;
@@ -189,5 +215,14 @@ case "${1:-}" in
              run_case minimal "$cfg" ;;
     verify)  verify_disk "$CACHE/logs/verify-$(date +%Y%m%d-%H%M%S).log" ;;
     full)    run_case full "$REPO/config.example" ;;
-    *) echo "usage: $0 {fetch|minimal|full|verify|iso [ISO]}" >&2; exit 2 ;;
+    wifi)    cfg=$RUN_DIR/wifi.config; scenario_config "$cfg"
+             SCENARIO=wifi PRE_SERVE=serve_wifi VM_EXTRA=wifi run_case wifi "$cfg" ;;
+    interactive)
+             cfg=$RUN_DIR/interactive.config; scenario_config "$cfg"
+             SCENARIO=interactive run_case interactive "$cfg" ;;
+    firstlogin)
+             cfg=$RUN_DIR/firstlogin.config
+             scenario_config "$cfg" 'DOTFILES_URL="http://10.0.2.2:'"$HTTP_PORT"'/dotfiles.git"' 'DOTFILES_REF="main"'
+             PRE_SERVE=serve_dotfiles VM_EXTRA=firstlogin run_case firstlogin "$cfg" ;;
+    *) echo "usage: $0 {fetch|minimal|full|wifi|interactive|firstlogin|verify|iso [ISO]}" >&2; exit 2 ;;
 esac

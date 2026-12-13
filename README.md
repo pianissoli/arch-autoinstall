@@ -76,6 +76,7 @@ the ISO at `/etc/arch-autoinstall/config` and rejects malformed lines.
 | `KEYMAP` | Console keymap (`/etc/vconsole.conf`). | `us` |
 | `DEFAULT_HOSTNAME` | Pre-filled answer for the hostname question. | `archlinux` |
 | `DEFAULT_USER` | Pre-filled answer for the username question. | `user` |
+| `SERIAL_CONSOLE` | `1` adds `console=ttyS0,115200` to the installed system's kernel command line (headless/VM testing; also settable as an unattended answer). | empty |
 
 `config.example` is the author's own configuration (Brazil, pt_BR, br-abnt2,
 his dotfiles); copy it and change it. The unattended answers file (see Testing)
@@ -141,6 +142,11 @@ What is true in each phase:
 - A non-zero exit is reported as a warning; the install still completes.
 
 ### Minimal layout
+
+A tiny, tested example lives in this repo: `test/fixtures/dotfiles-minimal/`
+(manifest, one-package list, a chroot hook and a first-login hook that record
+which phase ran and whether passwordless sudo was available). `test/vm.sh
+firstlogin` installs from it. Copy it as a starting point.
 
     my-dotfiles/
     ├── autoinstall.conf
@@ -213,6 +219,10 @@ Data lives in `~/.cache/arch-autoinstall/` (ISO, VM disk, logs).
 | `test/vm.sh verify` | Re-boots the last installed VM disk and re-runs the checks. |
 | `test/vm.sh iso [ISO]` | Boots your custom ISO (default: newest `out/*.iso`) through its own bootloader, lets the autostart run the installer, waits for power-off, then boots the installed disk and checks it. |
 
+| `test/vm.sh wifi` | Simulates a real Wi-Fi network inside the live VM (`mac80211_hwsim`, a network namespace holding the wired NIC plus `hostapd`, `dnsmasq` and NAT), so the installer is offline until it joins the SSID through `iwctl`. Types the answers over serial (no `--answers`), reboots into the install and checks the NetworkManager profile (mode 600, SSID, WPA-PSK, passphrase not in the log). |
+| `test/vm.sh interactive` | Runs `install.sh` without `--answers` and types every answer over serial: first invalid hostname/username, mismatched passwords and a wrong disk confirmation (must abort with the disk untouched), then the real install with defaults accepted, then the usual post-boot checks. |
+| `test/vm.sh firstlogin` | Serves `test/fixtures/dotfiles-minimal` as a git repo over HTTP, installs with it, then logs in twice over serial: checks the chroot hook (passwordless sudo available), the first-login hook (phase `first-login`, passwordless sudo NOT available), the package from the list, and that the hook does not run again at the second login. |
+
 Answers reach the VM through QEMU `fw_cfg` (`opt/arch-autoinstall/answers`);
 the autostart script reads them and passes `--answers` to the installer, only
 on the serial console. The password is generated randomly per run. The same
@@ -247,7 +257,10 @@ on the serial console. The password is generated randomly per run. The same
 ## Status / limitations / roadmap
 
 Tested in a VM (UEFI/OVMF) with `test/vm.sh`: the base install, the dotfiles
-chroot hook and the built ISO's autostart path (the latter via `test/vm.sh iso`).
+chroot hook, the built ISO's autostart path (`test/vm.sh iso`), the Wi-Fi
+selection path against a simulated access point (`wifi`), the interactive
+prompts typed over serial including the abort on a wrong disk confirmation
+(`interactive`) and the first-login hook (`firstlogin`).
 
 Limitations (by design for now):
 - UEFI only, x86_64 only, no BIOS/CSM, no Secure Boot.
@@ -257,9 +270,9 @@ Limitations (by design for now):
   16 GiB), ext4 root on the rest. GRUB is the only bootloader.
 
 Not yet tested:
-- The Wi-Fi selection path.
-- The interactive prompts on real hardware.
-- The first-login hook.
+- Anything on real hardware (real Wi-Fi chipsets, real disks, NVMe naming, a
+  physical USB boot). The Wi-Fi test uses `mac80211_hwsim`, not a real radio.
+- Wi-Fi networks that need more than a WPA2 passphrase (802.1X, hidden SSIDs).
 
 Roadmap: GitHub Actions builds and Releases are planned but not done; for now
 every build is local (`sudo ./build.sh`).

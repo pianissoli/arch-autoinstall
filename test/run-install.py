@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive the QEMU serial console (unix socket) for arch-autoinstall tests.
 
-Usage: run-install.py install SOCK LOG BASE_URL | isoinstall SOCK LOG | verify SOCK LOG
+Usage: run-install.py install|interactive|wifi SOCK LOG BASE_URL | isoinstall SOCK LOG | verify SOCK LOG
 Environment: VM_USER VM_HOST VM_PASSWORD VM_FULL
 """
 import os
@@ -11,6 +11,9 @@ import sys
 import time
 
 ANSI = re.compile(rb"\x1bP[^\x1b]*\x1b\\|\x1b\\|\x1b\[[0-9;?]*[!-/]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[=>]|\x1b\(B|\r")
+
+
+SHOW = re.compile(r"==>|ERROR|WARNING|FAILED|Install complete|Not in official")
 
 
 class Console:
@@ -108,11 +111,9 @@ def login(c, user, password, timeout):
     raise TimeoutError("login timed out")
 
 
-def do_install(sock, logpath, base):
-    c = Console(sock, logpath, show=re.compile(r"==>|ERROR|WARNING|FAILED|Install complete|Not in official"))
+def live_shell(c):
+    """Log in as root on the live ISO serial console and switch to a plain bash."""
     print("Waiting for the live system shell...", flush=True)
-    # Probe with a sentinel
-    # until the shell answers, then switch to a plain bash for predictable output.
     # No autologin on ttyS0: log in as root (empty password on the ISO).
     m, _ = c.expect(rb"archiso login: ", 300)
     if m is None:
@@ -136,11 +137,20 @@ def do_install(sock, logpath, base):
     c.send("exec env PS1='# ' TERM=dumb bash --norc --noprofile\n")
     time.sleep(2)
     c.run("stty cols 200", 20)
-    for name in ("install.sh", "config", "answers"):
+
+
+def fetch(c, base, names):
+    for name in names:
         rc, out = c.run("curl -fsS %s/%s -o /root/%s" % (base, name, name), 120)
         if rc:
             raise SystemExit("download of %s failed: %s" % (name, out))
     c.run("chmod +x /root/install.sh", 10)
+
+
+def do_install(sock, logpath, base):
+    c = Console(sock, logpath, show=SHOW)
+    live_shell(c)
+    fetch(c, base, ("install.sh", "config", "answers"))
     print("Running install.sh", flush=True)
     t0 = time.time()
     c.buf = b""
@@ -154,6 +164,129 @@ def do_install(sock, logpath, base):
     except TimeoutError:
         raise SystemExit("VM did not power off")
     print("Install finished in %ds" % (time.time() - t0), flush=True)
+
+
+def power_off_and_wait(c):
+    c.send("poweroff\n")
+    try:
+        c.expect(rb"@@NEVER@@", 120)
+    except TimeoutError:
+        raise SystemExit("VM did not power off")
+
+
+def typed_answers(c, pw, user, host, confirm, ssid_pick=None):
+    """Answer the interactive prompts. ssid_pick=(ssid, passphrase) for the Wi-Fi flow."""
+    if ssid_pick:
+        ssid, passphrase = ssid_pick
+        _, out = c.expect(rb"Choose network number: ", 120)
+        mm = re.search(rb"^\s*(\d+)\) " + re.escape(ssid.encode()) + rb"\s*$", out, re.M)
+        if not mm:
+            raise SystemExit("SSID %r not in the network list: %r" % (ssid, out[-400:]))
+        print("Wi-Fi list shows %s as number %s" % (ssid, mm.group(1).decode()), flush=True)
+        c.send(mm.group(1).decode() + "\n")
+        c.expect(rb"Passphrase for '" + re.escape(ssid.encode()) + rb"'[^:]*: ", 60)
+        c.send(passphrase + "\n")
+        c.expect(rb"Online via Wi-Fi", 180)
+    c.expect(rb"Hostname \[[^\]]*\]: ", 600)
+    c.send(host + "\n")
+    c.expect(rb"Username \[[^\]]*\]: ", 30)
+    c.send(user + "\n")
+    c.expect(rb"Password for \w+: ", 30)
+    c.send(pw + "\n")
+    c.expect(rb"Repeat password: ", 30)
+    c.send(pw + "\n")
+    c.expect(rb"Type 'yes, wipe /dev/vda' to continue: ", 30)
+    c.send(confirm + "\n")
+
+
+def interactive_install_to_poweroff(c, pw, user, host, ssid_pick=None):
+    c.buf = b""
+    t0 = time.time()
+    c.send("/root/install.sh --config /root/config\n")
+    typed_answers(c, pw, user, host, "yes, wipe /dev/vda", ssid_pick)
+    m, _ = c.expect(rb"(INSTALL FAILED|Reboot now\? \[Y/n\] )", 7200)
+    if m is None or m.group(1) == b"INSTALL FAILED":
+        raise SystemExit("INSTALL FAILED (see log)")
+    c.send("n\n")
+    c.expect(rb"Not rebooting\.", 30)
+    power_off_and_wait(c)
+    print("Install finished in %ds" % (time.time() - t0), flush=True)
+
+
+def wait_online(c):
+    """The live system may still be bringing the wired link up; do not let install.sh see a half-up network."""
+    rc, out = c.run("w() { local i; for i in $(seq 1 60); do curl -fsS -m 5 -o /dev/null https://archlinux.org && return 0; sleep 3; done; return 1; }; w", 400)
+    if rc:
+        raise SystemExit("live system never came online: " + out)
+
+
+def do_interactive(sock, logpath, base):
+    """No --answers: type every answer; first exercise validation and the aborting path."""
+    user, host, pw = os.environ["VM_USER"], os.environ["VM_HOST"], os.environ["VM_PASSWORD"]
+    c = Console(sock, logpath, show=SHOW)
+    live_shell(c)
+    fetch(c, base, ("install.sh", "config"))
+    wait_online(c)
+
+    print("Negative path: invalid input, mismatched passwords, wrong confirmation", flush=True)
+    c.buf = b""
+    c.send("/root/install.sh --config /root/config\n")
+    c.expect(rb"Hostname \[archtest\]: ", 300)
+    c.send("-bad_host\n")
+    c.expect(rb"Invalid hostname\.", 10)
+    c.expect(rb"Hostname \[archtest\]: ", 10)
+    c.send("\n")                      # empty answer takes the default
+    c.expect(rb"Username \[tester\]: ", 10)
+    c.send("Bad User\n")
+    c.expect(rb"Invalid username", 10)
+    c.expect(rb"Username \[tester\]: ", 10)
+    c.send("\n")
+    c.expect(rb"Password for tester: ", 10)
+    c.send(pw + "\n")
+    c.expect(rb"Repeat password: ", 10)
+    c.send(pw + "x\n")
+    c.expect(rb"Passwords are empty or do not match\.", 10)
+    c.expect(rb"Password for tester: ", 10)
+    c.send(pw + "\n")
+    c.expect(rb"Repeat password: ", 10)
+    c.send(pw + "\n")
+    c.expect(rb"Type 'yes, wipe /dev/vda' to continue: ", 30)
+    c.send("yes, wipe /dev/vdb\n")
+    c.expect(rb"disk not confirmed; aborting", 30)
+    c.expect(rb"# $", 30)
+    rc, out = c.run("wipefs /dev/vda; echo wipefs-done", 30)
+    ok1 = out == "wipefs-done"
+    rc, out = c.run("lsblk -n -o NAME,TYPE /dev/vda | wc -l; findmnt -n /mnt; echo mnt=$?", 30)
+    ok2 = out.split("\n")[0].strip() == "1" and out.endswith("mnt=1")
+    print("%s abort left no signatures/partitions on /dev/vda (wipefs empty, lsblk 1 line, /mnt not mounted)"
+          % ("PASS" if ok1 and ok2 else "FAIL"), flush=True)
+    if not (ok1 and ok2):
+        raise SystemExit("disk was touched by the aborted install")
+
+    print("Positive path: defaults accepted, correct confirmation", flush=True)
+    interactive_install_to_poweroff(c, pw, "", "")
+
+
+def do_wifi(sock, logpath, base):
+    user, host, pw = os.environ["VM_USER"], os.environ["VM_HOST"], os.environ["VM_PASSWORD"]
+    ssid, passphrase = "autoinstall-test", "testpass123"
+    c = Console(sock, logpath, show=SHOW)
+    live_shell(c)
+    fetch(c, base, ("install.sh", "config", "wifi-setup.sh"))
+    print("Setting up the simulated access point (hwsim + netns)...", flush=True)
+    rc, out = c.run("bash /root/wifi-setup.sh 2>&1 | tail -n 15", 600)
+    print("  | " + out.replace("\n", "\n  | "), flush=True)
+    if "wifi-setup: AP" not in out:
+        raise SystemExit("wifi-setup failed")
+    rc, out = c.run("ping -c1 -W3 10.0.2.2 >/dev/null 2>&1 || curl -fsS -m 5 -o /dev/null https://archlinux.org >/dev/null 2>&1; echo $?; "
+                    "ip -br link | grep -c '^wlan'", 60)
+    print("Offline check (first line must be nonzero): %s" % out.replace("\n", " | "), flush=True)
+    if out.split("\n")[0] == "0":
+        raise SystemExit("root namespace is still online; Wi-Fi path would not be exercised")
+    rc, out = c.run("iwctl device list 2>&1 | sed 's/\\x1b\\[[0-9;]*m//g'; iwctl station list 2>&1 | sed 's/\\x1b\\[[0-9;]*m//g'; "
+                    "systemctl is-active iwd; ip -br link", 30)
+    print("  | " + out.replace("\n", "\n  | "), flush=True)
+    interactive_install_to_poweroff(c, pw, user, host, (ssid, passphrase))
 
 
 def do_isoinstall(sock, logpath):
@@ -201,6 +334,24 @@ FULL_CHECKS = [
 ]
 
 
+WIFI_NM = "/etc/NetworkManager/system-connections/autoinstall-test.nmconnection"
+WIFI_CHECKS = [
+    ("wifi profile mode/owner", "sudo -n stat -c '%a %U' " + WIFI_NM, r"^600 root$"),
+    ("wifi profile fields", "sudo -n grep -E '^(type|ssid|key-mgmt|autoconnect)=' " + WIFI_NM,
+     r"type=wifi\nautoconnect=true\nssid=autoinstall-test\nkey-mgmt=wpa-psk"),
+    ("wifi psk present (value not shown)", "sudo -n grep -c '^psk=.\\+' " + WIFI_NM, r"^1$"),
+    ("psk not in install log", "sudo -n grep -cF -- testpass123 /var/log/arch-autoinstall.log; true", r"^0$"),
+]
+FIRSTLOGIN_CHECKS = [
+    ("tree installed (dotfiles package list)", "pacman -Q tree", r"^tree "),
+    ("chroot hook marker", "cat ~/.chroot-hook-marker", r"^phase=chroot user=\w+ sudo_nopasswd=available$"),
+    ("temp sudoers removed after hook", "sudo -n test ! -e /etc/sudoers.d/99-arch-autoinstall-temp && echo absent", r"absent"),
+]
+# Run right after the very first login, before sudo is primed with the password.
+FIRST_LOGIN_MARKER = ("first-login marker", "cat ~/.first-login-hook-marker",
+                      r"^phase=first-login user=\w+ sudo_nopasswd=unavailable$")
+
+
 def do_verify(sock, logpath):
     user = os.environ["VM_USER"]
     pw = os.environ["VM_PASSWORD"]
@@ -211,12 +362,11 @@ def do_verify(sock, logpath):
     time.sleep(1)
     c.run("stty cols 200", 10)
     c.run("unalias -a; export VM_PASSWORD=%s" % pw, 10)
-    # Prime sudo (first-use lecture, timestamp) so the checks produce clean output.
-    c.run("echo $VM_PASSWORD | sudo -S -p '' true", 30)
-    c.buf = b""
+    extra = os.environ.get("VM_EXTRA", "")
     failed = 0
-    checks = list(CHECKS) + (FULL_CHECKS if os.environ.get("VM_FULL") == "1" else [])
-    for name, cmd, rx in checks:
+
+    def check(name, cmd, rx):
+        nonlocal failed
         rc, out = c.run(cmd, 60)
         if name == "hostname":
             ok = out.strip() == host
@@ -226,6 +376,28 @@ def do_verify(sock, logpath):
             ok = rc == 0 and (rx is None or re.search(rx, out, re.M) is not None)
         print("%s %s: %s" % ("PASS" if ok else "FAIL", name, out.replace("\n", " | ")[:150]), flush=True)
         failed += 0 if ok else 1
+
+    if extra == "firstlogin":
+        # This login is the first one: the profile.d hook has just run.
+        check(*FIRST_LOGIN_MARKER)
+        check("pending flag consumed", "ls ~/.arch-autoinstall-first-login-pending 2>&1; true", r"No such file")
+    # Prime sudo (first-use lecture, timestamp) so the checks produce clean output.
+    c.run("echo $VM_PASSWORD | sudo -S -p '' true", 30)
+    c.buf = b""
+    checks = list(CHECKS) + (FULL_CHECKS if os.environ.get("VM_FULL") == "1" else [])
+    checks += {"wifi": WIFI_CHECKS, "firstlogin": FIRSTLOGIN_CHECKS}.get(extra, [])
+    for name, cmd, rx in checks:
+        check(name, cmd, rx)
+    if extra == "firstlogin":
+        print("Logging out and in again: the hook must not run twice", flush=True)
+        c.buf = b""
+        c.send("exit\n")
+        c.expect(rb"login: $", 60)
+        c.buf = b""
+        login(c, user, pw, 120)
+        time.sleep(1)
+        c.run("stty cols 200", 10)
+        check("hook did not run again", "wc -l < ~/.first-login-hook-marker", r"^1$")
     if failed:
         raise SystemExit("%d check(s) failed" % failed)
     print("All checks passed.")
@@ -235,6 +407,10 @@ def main():
     mode, sock, logpath = sys.argv[1:4]
     if mode == "install":
         do_install(sock, logpath, sys.argv[4])
+    elif mode == "interactive":
+        do_interactive(sock, logpath, sys.argv[4])
+    elif mode == "wifi":
+        do_wifi(sock, logpath, sys.argv[4])
     elif mode == "isoinstall":
         do_isoinstall(sock, logpath)
     else:

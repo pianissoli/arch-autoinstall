@@ -85,6 +85,7 @@ CFG_LOCALES="en_US.UTF-8"
 CFG_KEYMAP="us"
 CFG_DEFAULT_HOSTNAME="archlinux"
 CFG_DEFAULT_USER="user"
+CFG_SERIAL_CONSOLE=""   # 1 = add console=ttyS0 to the installed GRUB cmdline (VM/headless testing)
 if [ -f "$CONFIG_FILE" ]; then
     log "Reading config: $CONFIG_FILE"
     parse_kv "$CONFIG_FILE" CFG_
@@ -116,7 +117,7 @@ setup_network() {
     if is_online; then log "Already online."; return; fi
     command -v iwctl >/dev/null || die "offline and iwctl is not available"
     local dev
-    dev=$(iwctl station list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '/station/ {print $2; exit}' || true)
+    dev=$(iwctl station list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '$2 ~ /^(connected|disconnected|connecting|disconnecting|roaming)$/ {print $1; exit}' || true)
     [ -n "$dev" ] || die "offline and no Wi-Fi station found"
     [ "$UNATTENDED" -eq 0 ] || die "offline; unattended mode cannot configure Wi-Fi"
     log "Wi-Fi station: $dev"
@@ -419,7 +420,7 @@ CHROOT
     # Password handed over through a root-only file, never on a command line.
     ( umask 077; printf '%s' "$PASS_T" >"$MNT/root/.arch-autoinstall-pw" )
     TIMEZONE=$CFG_TIMEZONE LOCALES=$CFG_LOCALES FIRST_LOCALE=$first_locale KEYMAP=$CFG_KEYMAP \
-        TARGET_HOST=$HOSTNAME_T TARGET_USER=$USER_T SERIAL_CONSOLE=${ANS_SERIAL_CONSOLE:-0} \
+        TARGET_HOST=$HOSTNAME_T TARGET_USER=$USER_T SERIAL_CONSOLE=${ANS_SERIAL_CONSOLE:-${CFG_SERIAL_CONSOLE:-0}} \
         arch-chroot "$MNT" /bin/bash -c '/root/arch-autoinstall-chroot.sh' \
         || { rm -f "$MNT/root/.arch-autoinstall-pw" "$tmp"; die "base configuration failed"; }
     rm -f "$MNT/root/.arch-autoinstall-pw" "$tmp"
