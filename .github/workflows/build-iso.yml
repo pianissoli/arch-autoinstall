@@ -33,9 +33,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     # Boots the ISO in QEMU and runs a full install. This depends on nested
-    # virtualisation (/dev/kvm) being available on the hosted runner; if it is
-    # flaky or unavailable the failure is reported but does not block the release.
-    continue-on-error: true
+    # virtualisation (/dev/kvm) being available on the hosted runner.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
