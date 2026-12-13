@@ -277,6 +277,21 @@ Not yet tested:
 Roadmap: GitHub Actions builds and Releases are planned but not done; for now
 every build is local (`sudo ./build.sh`).
 
+## CI builds and releases
+
+`.github/workflows/build-iso.yml` builds the ISO in GitHub Actions
+(Arch Linux container, `./build.sh --config config.example`), then boots it in
+QEMU/KVM and runs `test/vm.sh iso` as an unattended install test. The ISO and
+its `.sha256` are kept as a workflow artifact for 7 days.
+
+It runs on manual dispatch (Actions tab, "Build ISO", "Run workflow") and
+whenever a tag starting with `v` is pushed. Pushing a tag also publishes a
+GitHub Release with the ISO and checksum attached:
+
+    git tag v2026.12.13 && git push origin v2026.12.13
+
+Verify a downloaded ISO with `sha256sum -c arch-autoinstall-*.iso.sha256`.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
