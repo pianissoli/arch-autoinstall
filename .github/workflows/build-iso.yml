@@ -38,27 +38,33 @@ jobs:
     # flaky or unavailable the failure is reported but does not block the release.
     continue-on-error: true
     timeout-minutes: 60
-    container:
-      image: archlinux:latest
-      options: --device /dev/kvm
     steps:
-      - name: Install test dependencies
-        run: pacman -Syu --noconfirm qemu-base edk2-ovmf python libarchive git
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: iso
           path: out
-      - name: Check KVM
-        run: test -w /dev/kvm
+      # A job container starts before any step runs, so KVM is enabled on the
+      # host first and the Arch container is started manually afterwards.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -w /dev/kvm
       - name: Test ISO in VM
-        run: test/vm.sh iso out/*.iso
+        run: |
+          docker run --rm --device /dev/kvm -v "$PWD:/work" -w /work \
+            -e ARCH_AUTOINSTALL_CACHE=/work/vmcache archlinux:latest bash -euxc '
+              pacman -Syu --noconfirm qemu-base edk2-ovmf python libarchive git
+              test/vm.sh iso out/*.iso
+            '
       - name: Upload VM logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: vm-logs
-          path: /root/.cache/arch-autoinstall/logs/
+          path: vmcache/logs/
           retention-days: 7
           if-no-files-found: ignore
 
