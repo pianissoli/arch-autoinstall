@@ -1,0 +1,80 @@
+name: Build ISO
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci]  # TEMP
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm archiso git
+      - uses: actions/checkout@v7
+      - name: Build ISO
+        run: ./build.sh --config config.example --out out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iso
+          path: |
+            out/*.iso
+            out/*.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    # Boots the ISO in QEMU and runs a full install. This depends on nested
+    # virtualisation (/dev/kvm) being available on the hosted runner; if it is
+    # flaky or unavailable the failure is reported but does not block the release.
+    continue-on-error: true
+    timeout-minutes: 60
+    container:
+      image: archlinux:latest
+      options: --device /dev/kvm
+    steps:
+      - name: Install test dependencies
+        run: pacman -Syu --noconfirm qemu-base edk2-ovmf python libarchive git
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: iso
+          path: out
+      - name: Check KVM
+        run: test -w /dev/kvm
+      - name: Test ISO in VM
+        run: test/vm.sh iso out/*.iso
+      - name: Upload VM logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vm-logs
+          path: /root/.cache/arch-autoinstall/logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: iso
+          path: out
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" out/*.iso out/*.sha256 --generate-notes
