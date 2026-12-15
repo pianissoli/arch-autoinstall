@@ -115,16 +115,23 @@ WIFI_SSID="" WIFI_PASS=""
 setup_network() {
     step "Network"
     if is_online; then log "Already online."; return; fi
+    # The installer can autostart before DHCP in the live env has finished.
+    log "Waiting for network..."
+    local w
+    for w in $(seq 1 10); do
+        sleep 3
+        is_online && { log "Online."; return; }
+    done
+    [ "$UNATTENDED" -eq 0 ] || die "offline; unattended mode cannot configure Wi-Fi"
     command -v iwctl >/dev/null || die "offline and iwctl is not available"
     local dev
-    dev=$(iwctl station list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '$2 ~ /^(connected|disconnected|connecting|disconnecting|roaming)$/ {print $1; exit}' || true)
+    dev=$(timeout 15 iwctl station list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '$2 ~ /^(connected|disconnected|connecting|disconnecting|roaming)$/ {print $1; exit}' || true)
     [ -n "$dev" ] || die "offline and no Wi-Fi station found"
-    [ "$UNATTENDED" -eq 0 ] || die "offline; unattended mode cannot configure Wi-Fi"
     log "Wi-Fi station: $dev"
-    iwctl station "$dev" scan || true
+    timeout 15 iwctl station "$dev" scan || true
     sleep 4
     local -a ssids=()
-    mapfile -t ssids < <(iwctl station "$dev" get-networks 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+    mapfile -t ssids < <(timeout 15 iwctl station "$dev" get-networks 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
         | awk 'NR>4 && NF {sub(/^[ >]+/,""); sub(/[ ]+(psk|open|8021x)[ ]+.*$/,""); sub(/[ ]+(psk|open|8021x)$/,""); print}' | awk '!seen[$0]++')
     [ "${#ssids[@]}" -gt 0 ] || die "no Wi-Fi networks found"
     local i
@@ -139,9 +146,11 @@ setup_network() {
     WIFI_SSID=${ssids[$((choice - 1))]}
     read -r -s -p "Passphrase for '$WIFI_SSID' (empty for open network): " WIFI_PASS; echo
     if [ -n "$WIFI_PASS" ]; then
-        iwctl --passphrase "$WIFI_PASS" station "$dev" connect "$WIFI_SSID" >/dev/null
+        timeout 30 iwctl --passphrase "$WIFI_PASS" station "$dev" connect "$WIFI_SSID" >/dev/null \
+            || die "Wi-Fi connect to '$WIFI_SSID' failed or timed out"
     else
-        iwctl station "$dev" connect "$WIFI_SSID"
+        timeout 30 iwctl station "$dev" connect "$WIFI_SSID" \
+            || die "Wi-Fi connect to '$WIFI_SSID' failed or timed out"
     fi
     local n
     for n in $(seq 1 20); do is_online && break; sleep 2; done
